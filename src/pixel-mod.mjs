@@ -134,6 +134,9 @@ async function purgeAll(msg, actor) {
   await say(`⚠️ This deletes **every message** in ${ch}${inPlace ? "" : ". The channel gets remade with the same settings, so pins, webhooks and other bots' links to it are lost"}.\nType \`confirm purge\` within 30 seconds to go ahead.`);
   const got = await ch.awaitMessages({ filter: m => m.author.id === actor.id && m.content.trim().toLowerCase() === "confirm purge", max: 1, time: 30000 }).catch(() => null);
   if (!got?.size) return say("`purge all` cancelled"), true;
+  // counts against the same rate limit as kicks and bans, so one rogue
+  // account can't wipe channel after channel (the owner is exempt)
+  if (!heavyOk(actor)) return say(`slow down: max ${HEAVY_LIMIT} kicks, bans and purge alls per ${fmt(HEAVY_WINDOW)}`), true;
 
   purgeAllBusy.add(ch.id);
   const tag = `purge all by ${actor.user.tag}`;

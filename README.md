@@ -24,7 +24,7 @@ So a mod saying "ban that guy lol" does nothing, but `ban @user` works. Non-staf
 - Nobody can act on the server owner or anyone with the owner role. Only the server owner's own account can.
 - Normal rank rule: you can only act on people whose top role is below yours.
 - `ban`, `unban` and `softban` only work for people in `banUserIds`, roles in `banRoleIds`, and the owner.
-- A mod can do at most `heavyLimit` kicks and bans per `heavyWindowMinutes` (5 per 10 minutes by default).
+- A mod can do at most `heavyLimit` kicks, bans and `purge all`s per `heavyWindowMinutes` (5 per 10 minutes by default).
 - `role add` can't hand out roles with staff permissions (Administrator, Ban, Kick, Manage Roles and so on). Only the owner can.
 - Every action is posted to your mod-log channel.
 
