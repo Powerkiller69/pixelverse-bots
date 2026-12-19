@@ -113,7 +113,7 @@ Moderator
 ### 3. Get the code and install
 
 ```bash
-git clone https://github.com/<your-username>/pixelverse-bots.git
+git clone https://github.com/Powerkiller69/pixelverse-bots.git
 cd pixelverse-bots
 npm install
 ```
