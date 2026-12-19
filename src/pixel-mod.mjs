@@ -104,6 +104,15 @@ const HELP = [
 
 const ALIASES = { dc: "disconnect", dcall: "disconnectall", mute: "timeout", unmute: "untimeout", whois: "userinfo", clear: "purge", warns: "warnings", history: "modlogs", delwarn: "unwarn" };
 
+// Log channels are never purged: the mod-log, anything in logChannelIds or
+// purgeAllBlockedChannelIds, and any channel whose name has "log" or "logs"
+// as a word (mod-logs, security-logs, bot-logs, wick-modlogs...).
+const LOG_NAME = /(?<![a-z])(mod)?logs?(?![a-z])/i;
+const isLogChannel = (ch) => ch.id === cfg.logChannelId
+  || (cfg.logChannelIds || []).includes(ch.id)
+  || (cfg.purgeAllBlockedChannelIds || []).includes(ch.id)
+  || LOG_NAME.test(ch.name || "");
+
 // "purge all": wipe every message in the channel it's typed in.
 // Ban-list only, and the mod has to type "confirm purge" within 30 seconds.
 // Normal channels are cloned (same name, topic, permissions, slowmode, category
@@ -118,7 +127,7 @@ async function purgeAll(msg, actor) {
   const say = (t) => msg.reply({ content: t, allowedMentions: { repliedUser: false, parse: [] } });
   if (!canBan(actor)) return say("only the owner and the ban list can use `purge all`"), true;
   if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(ch.type)) return say("`purge all` only works in normal text channels"), true;
-  if (ch.id === cfg.logChannelId || (cfg.purgeAllBlockedChannelIds || []).includes(ch.id)) return say("this channel is protected from `purge all`"), true;
+  if (isLogChannel(ch)) return say("log channels can't be purged"), true;
   if (purgeAllBusy.has(ch.id)) return say("already clearing this channel"), true;
 
   const inPlace = ch.id === g.rulesChannelId || ch.id === g.publicUpdatesChannelId || (cfg.purgeAllInPlaceChannelIds || []).includes(ch.id);
@@ -405,6 +414,7 @@ async function run(msg, actor, word, args, rest) {
       if (args.length === 1 && args[0].toLowerCase() === "all") return purgeAll(msg, actor);
       const n = Number(args[0]);
       if (!Number.isInteger(n) || n < 1) return;
+      if (isLogChannel(msg.channel)) return say("log channels can't be purged"), true;
       const count = Math.min(n, 100);
       const uid = userIdOf(args[1] || "");
       await msg.delete().catch(() => {});
