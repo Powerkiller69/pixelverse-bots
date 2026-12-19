@@ -97,12 +97,71 @@ const HELP = [
   "**Voice:** `move @user <vc>` · `moveall <vc> to <vc>` · `moverole @role <vc>` · `disconnect @user` · `disconnectall <vc>` · `vcmute @user` · `vcunmute @user`",
   "**Members:** `warn @user reason` · `warnings @user` · `unwarn @user 2` · `clearwarns @user` · `modlogs @user` · `timeout @user 10m reason` · `untimeout @user` · `kick @user reason` · `nick @user new name` · `userinfo @user`",
   "**Bans** (ban list and owner only): `ban @user reason` · `unban <user id>` · `softban @user reason`",
-  "**Channels:** `purge 20` · `purge 20 @user` · `lock #channel` · `unlock #channel` · `slowmode 10s #channel` · `slowmode off`",
+  "**Channels:** `purge 20` · `purge 20 @user` · `purge all` (ban list, asks to confirm) · `lock #channel` · `unlock #channel` · `slowmode 10s #channel` · `slowmode off`",
   "**Roles:** `role add @user @role` · `role remove @user @role`",
   `${WARN_LIMIT} warns = auto-mute for ${fmt(AUTO_MUTE_MS)}.${WARN_EXPIRE_MS ? ` Warns expire after ${cfg.warnExpireDays} days.` : ""} Nobody can act on the owner or the owner role.`,
 ].join("\n");
 
 const ALIASES = { dc: "disconnect", dcall: "disconnectall", mute: "timeout", unmute: "untimeout", whois: "userinfo", clear: "purge", warns: "warnings", history: "modlogs", delwarn: "unwarn" };
+
+// "purge all": wipe every message in the channel it's typed in.
+// Ban-list only, and the mod has to type "confirm purge" within 30 seconds.
+// Normal channels are cloned (same name, topic, permissions, slowmode, category
+// and position) and the old one deleted, which also clears messages older than
+// 14 days that Discord won't bulk-delete. Channels Discord won't let a bot
+// delete (rules, community updates) and channels in purgeAllInPlaceChannelIds
+// are cleared message by message instead.
+const purgeAllBusy = new Set();
+async function purgeAll(msg, actor) {
+  const g = msg.guild;
+  const ch = msg.channel;
+  const say = (t) => msg.reply({ content: t, allowedMentions: { repliedUser: false, parse: [] } });
+  if (!canBan(actor)) return say("only the owner and the ban list can use `purge all`"), true;
+  if (![ChannelType.GuildText, ChannelType.GuildAnnouncement].includes(ch.type)) return say("`purge all` only works in normal text channels"), true;
+  if (ch.id === cfg.logChannelId || (cfg.purgeAllBlockedChannelIds || []).includes(ch.id)) return say("this channel is protected from `purge all`"), true;
+  if (purgeAllBusy.has(ch.id)) return say("already clearing this channel"), true;
+
+  const inPlace = ch.id === g.rulesChannelId || ch.id === g.publicUpdatesChannelId || (cfg.purgeAllInPlaceChannelIds || []).includes(ch.id);
+  await say(`⚠️ This deletes **every message** in ${ch}${inPlace ? "" : ". The channel gets remade with the same settings, so pins, webhooks and other bots' links to it are lost"}.\nType \`confirm purge\` within 30 seconds to go ahead.`);
+  const got = await ch.awaitMessages({ filter: m => m.author.id === actor.id && m.content.trim().toLowerCase() === "confirm purge", max: 1, time: 30000 }).catch(() => null);
+  if (!got?.size) return say("`purge all` cancelled"), true;
+
+  purgeAllBusy.add(ch.id);
+  const tag = `purge all by ${actor.user.tag}`;
+  try {
+    if (!inPlace) {
+      const fresh = await ch.clone({ reason: tag });
+      await fresh.setPosition(ch.rawPosition).catch(() => {});
+      if (g.systemChannelId === ch.id) await g.setSystemChannel(fresh, tag).catch(() => {});
+      await ch.delete(tag);
+      const caseId = addCase("purge all", null, actor, `#${ch.name}`);
+      await log(g, actor, "purge all", `case #${caseId}: cleared every message in #${ch.name} (channel remade as ${fresh})`, 0x992d22);
+      await fresh.send(`🧹 channel cleared by ${actor}`).catch(() => {});
+      return true;
+    }
+    // in place: bulk-delete recent messages, delete older ones one by one
+    let recent = 0, old = 0;
+    for (;;) {
+      const batch = await ch.messages.fetch({ limit: 100 });
+      if (!batch.size) break;
+      const cutoff = Date.now() - 14 * 864e5 + 60e3;
+      const young = batch.filter(m => m.createdTimestamp > cutoff);
+      const before = recent + old;
+      if (young.size) recent += (await ch.bulkDelete(young, true).catch(() => ({ size: 0 }))).size;
+      for (const m of batch.filter(m => m.createdTimestamp <= cutoff).values()) {
+        await m.delete().then(() => old++).catch(() => {});
+      }
+      if (recent + old === before) break; // nothing in this batch could be deleted, stop
+    }
+    const caseId = addCase("purge all", null, actor, `#${ch.name}`);
+    await log(g, actor, "purge all", `case #${caseId}: cleared ${ch} in place, ${recent + old} messages deleted`, 0x992d22);
+    const note = await ch.send(`🧹 cleared ${recent + old} messages`).catch(() => null);
+    if (note) setTimeout(() => note.delete().catch(() => {}), 5000);
+    return true;
+  } finally {
+    purgeAllBusy.delete(ch.id);
+  }
+}
 
 async function run(msg, actor, word, args, rest) {
   const g = msg.guild;
@@ -343,6 +402,7 @@ async function run(msg, actor, word, args, rest) {
 
     // ---- channels ----
     case "purge": {
+      if (args.length === 1 && args[0].toLowerCase() === "all") return purgeAll(msg, actor);
       const n = Number(args[0]);
       if (!Number.isInteger(n) || n < 1) return;
       const count = Math.min(n, 100);

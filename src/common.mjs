@@ -36,6 +36,8 @@ const DEFAULTS = {
   banUserIds: [],
   banRoleIds: [],
   logChannelId: "",
+  purgeAllBlockedChannelIds: [],
+  purgeAllInPlaceChannelIds: [],
   warnLimit: 3,
   warnExpireDays: 30,
   autoMuteMinutes: 60,

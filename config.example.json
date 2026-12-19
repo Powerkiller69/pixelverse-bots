@@ -5,6 +5,8 @@
   "banUserIds": [],
   "banRoleIds": ["ADMIN_ROLE_ID"],
   "logChannelId": "MOD_LOG_CHANNEL_ID",
+  "purgeAllBlockedChannelIds": [],
+  "purgeAllInPlaceChannelIds": [],
 
   "warnLimit": 3,
   "warnExpireDays": 30,

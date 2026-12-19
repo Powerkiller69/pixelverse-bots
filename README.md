@@ -60,6 +60,7 @@ So a mod saying "ban that guy lol" does nothing, but `ban @user` works. Non-staf
 | **Channels** | |
 | `purge 20` (or `clear`) | Delete the last 20 messages (max 100, newer than 14 days) |
 | `purge 20 @user` | Delete that person's last 20 messages, looking back up to 500 messages |
+| `purge all` (ban list only) | Delete **every** message in the channel. You must type `confirm purge` within 30 seconds. The channel is remade with the same name, topic, permissions, slowmode and spot, so even messages older than 14 days go. Pins, webhooks and other bots' links to the channel are lost. The mod-log can't be purged |
 | `lock #channel` / `unlock #channel` | Stop or allow @everyone sending messages there |
 | `slowmode 10s` / `slowmode 10s #channel` / `slowmode off` | Set slowmode |
 | **Roles** | |
@@ -147,6 +148,8 @@ Copy `config.example.json` to `config.json`. To copy IDs, turn on **Developer Mo
 | `banUserIds` | Extra people allowed to ban, by user ID |
 | `banRoleIds` | Roles allowed to ban, such as Admin |
 | `logChannelId` | Your private mod-log channel |
+| `purgeAllBlockedChannelIds` | Channels `purge all` must never touch |
+| `purgeAllInPlaceChannelIds` | Channels `purge all` clears message by message instead of remaking, for channels other bots point at. Slower for old messages. Rules and community-updates channels are always done this way |
 | `warnLimit` | Warns before an auto-mute (default 3) |
 | `warnExpireDays` | Days before a warn stops counting (default 30, `0` = never). Expired warns still show in `modlogs` |
 | `autoMuteMinutes` | Auto-mute length (default 60) |
