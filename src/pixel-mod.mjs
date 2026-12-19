@@ -1,0 +1,389 @@
+#!/usr/bin/env node
+// Pixel Mod: the bot every mod uses.
+// No prefix and no slash commands. A mod types a plain message like
+//   ban @user spamming      move @user General      purge 20
+// and the bot acts. It only reacts when ALL of these are true:
+//   1. the sender is staff (a role in staffRoleIds, the owner role, or the server owner)
+//   2. the first word is a command word
+//   3. the message names a real target (an @mention, a user id, a #channel,
+//      a voice channel name, or a number for purge/slowmode)
+// So "ban that guy lol" does nothing, but "ban @user" works.
+//
+// Rules for every command:
+//   - nobody can act on the server owner or anyone with the owner role
+//     (only the server owner's own account can)
+//   - normal rank rule: you can only act on people below your top role
+//   - ban, unban and softban: only banUserIds, banRoleIds and the owner
+//   - every action is logged to the mod-log channel
+//   - a mod can do at most heavyLimit bans/kicks per heavyWindowMinutes, so one
+//     rogue account can't empty the server
+// Settings live in config.json, the token in .env (PIXEL_MOD_TOKEN).
+
+import { Client, GatewayIntentBits, ChannelType, EmbedBuilder, PermissionFlagsBits } from "discord.js";
+import { loadEnv, loadConfig, store, singleInstance, ranks, logger, parseDuration, fmt, userIdOf, channelIdOf, roleIdOf } from "./common.mjs";
+
+const getEnv = loadEnv();
+const TOKEN = getEnv("PIXEL_MOD_TOKEN");
+const cfg = loadConfig();
+
+const GUILD_ID = cfg.guildId;
+const OWNER_ROLE = cfg.ownerRoleId;
+const WARN_LIMIT = cfg.warnLimit;
+const AUTO_MUTE_MS = cfg.autoMuteMinutes * 6e4;
+const DEFAULT_TIMEOUT_MS = cfg.defaultTimeoutMinutes * 6e4;
+const HEAVY_LIMIT = cfg.heavyLimit;
+const HEAVY_WINDOW = cfg.heavyWindowMinutes * 6e4;
+const { top, isOwner, isStaff, canBan, canTouch } = ranks(cfg);
+const log = logger(cfg, "Pixel Mod");
+
+// Roles nobody but the owner can hand out with "role add".
+const DANGEROUS = [
+  PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.ManageChannels, PermissionFlagsBits.BanMembers, PermissionFlagsBits.KickMembers,
+  PermissionFlagsBits.ManageWebhooks, PermissionFlagsBits.MentionEveryone, PermissionFlagsBits.ModerateMembers,
+];
+
+// ---------- warn storage ----------
+const warnStore = store("warns.json", {});
+const warns = warnStore.get();
+const saveWarns = () => warnStore.set(warns);
+
+const heavy = new Map(); // mod id -> timestamps of bans/kicks
+function heavyOk(actor) {
+  if (isOwner(actor)) return true;
+  const now = Date.now();
+  const list = (heavy.get(actor.id) || []).filter(t => now - t < HEAVY_WINDOW);
+  heavy.set(actor.id, list);
+  if (list.length >= HEAVY_LIMIT) return false;
+  list.push(now);
+  return true;
+}
+
+const plain = (s) => s.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, "").replace(/\s+/g, " ").trim();
+const isVoice = (c) => c && (c.type === ChannelType.GuildVoice || c.type === ChannelType.GuildStageVoice);
+
+// voice channel from a <#mention> or its name ("General", "gaming 1", "chill zone")
+function findVoice(guild, text) {
+  if (!text) return null;
+  const id = channelIdOf(text.trim());
+  if (id) { const c = guild.channels.cache.get(id); return isVoice(c) ? c : null; }
+  const want = plain(text);
+  if (!want) return null;
+  const vcs = guild.channels.cache.filter(isVoice);
+  return vcs.find(c => plain(c.name) === want) || vcs.find(c => plain(c.name).startsWith(want)) || null;
+}
+function findText(guild, tok) {
+  const id = channelIdOf(tok || "");
+  const c = id && guild.channels.cache.get(id);
+  return c && c.isTextBased() && !isVoice(c) ? c : null;
+}
+
+// ---------- commands ----------
+// Each command returns undefined (= "not a real command, stay quiet") when
+// the target is missing, so normal chat never triggers anything.
+const HELP = [
+  "**Pixel Mod commands** (no prefix, just type them)",
+  "**Voice:** `move @user <vc>` · `moveall <vc> to <vc>` · `moverole @role <vc>` · `disconnect @user` · `disconnectall <vc>` · `vcmute @user` · `vcunmute @user`",
+  "**Members:** `warn @user reason` · `warnings @user` · `clearwarns @user` · `timeout @user 10m reason` · `untimeout @user` · `kick @user reason` · `nick @user new name` · `userinfo @user`",
+  "**Bans** (ban list and owner only): `ban @user reason` · `unban <user id>` · `softban @user reason`",
+  "**Channels:** `purge 20` · `purge 20 @user` · `lock #channel` · `unlock #channel` · `slowmode 10s #channel` · `slowmode off`",
+  "**Roles:** `role add @user @role` · `role remove @user @role`",
+  `${WARN_LIMIT} warns = auto-mute for ${fmt(AUTO_MUTE_MS)}. Nobody can act on the owner or the owner role.`,
+].join("\n");
+
+const ALIASES = { dc: "disconnect", dcall: "disconnectall", mute: "timeout", unmute: "untimeout", whois: "userinfo", clear: "purge", warns: "warnings" };
+
+async function run(msg, actor, word, args, rest) {
+  const g = msg.guild;
+  const me = g.members.me;
+  const say = (t) => msg.reply({ content: t, allowedMentions: { repliedUser: false, parse: [] } });
+
+  // resolve the first argument as a member; undefined if it isn't one
+  const member = async () => {
+    const id = userIdOf(args[0] || "");
+    if (!id) return undefined;
+    return (await g.members.fetch(id).catch(() => null)) || null;
+  };
+  const guard = (t, verb, opts) => {
+    if (!t) { say("can't find that member"); return false; }
+    if (!canTouch(actor, t, opts)) { say(`you can't ${verb} ${t}, they're protected`); return false; }
+    return true;
+  };
+  const reasonFrom = (i) => args.slice(i).join(" ").trim() || "no reason given";
+  const tag = `by ${actor.user.tag}`;
+
+  // ---- voice ----
+  const voiceOne = async (verb, fn) => {
+    const t = await member(); if (t === undefined) return;
+    if (!guard(t, verb, { allowSelf: true })) return true;
+    if (!t.voice.channelId) return say(`${t} isn't in voice`), true;
+    await fn(t);
+    await log(g, actor, "voice", `${verb} ${t}`);
+    return say(`done: ${verb} ${t}`), true;
+  };
+  const voiceMany = async (verb, members, fn) => {
+    let ok = 0; const skipped = [];
+    for (const t of members) {
+      if (!canTouch(actor, t, { allowSelf: true })) { skipped.push(t.displayName); continue; }
+      try { await fn(t); ok++; } catch { skipped.push(t.displayName); }
+    }
+    await log(g, actor, "voice", `${verb}: ${ok} people${skipped.length ? `, skipped ${skipped.join(", ")}` : ""}`);
+    return say(`done, ${ok} people${skipped.length ? `. skipped (protected): ${skipped.join(", ")}` : ""}`), true;
+  };
+
+  switch (word) {
+    case "modhelp":
+      return say(HELP), true;
+
+    case "move": {
+      const to = findVoice(g, args.slice(1).join(" "));
+      if (!to) return;
+      return voiceOne(`moved to ${to}:`, t => t.voice.setChannel(to.id, `move ${tag}`));
+    }
+    case "moveall": {
+      // "moveall #from #to" or "moveall Gaming 1 to General"
+      let from, to;
+      const ids = [...rest.matchAll(/<#(\d{17,20})>/g)].map(m => m[1]);
+      if (ids.length >= 2) { from = findVoice(g, `<#${ids[0]}>`); to = findVoice(g, `<#${ids[1]}>`); }
+      else {
+        const parts = rest.split(/\s+to\s+/i);
+        if (parts.length === 2) { from = findVoice(g, parts[0]); to = findVoice(g, parts[1]); }
+      }
+      if (!from || !to) return;
+      return voiceMany(`moveall ${from} → ${to}`, [...from.members.values()], t => t.voice.setChannel(to.id, `moveall ${tag}`));
+    }
+    case "moverole": {
+      const rid = roleIdOf(args[0] || ""); const to = findVoice(g, args.slice(1).join(" "));
+      if (!rid || !to) return;
+      const list = g.voiceStates.cache.filter(v => v.channelId && v.channelId !== to.id && v.member?.roles.cache.has(rid)).map(v => v.member);
+      return voiceMany(`moverole <@&${rid}> → ${to}`, list, t => t.voice.setChannel(to.id, `moverole ${tag}`));
+    }
+    case "disconnect":
+      return voiceOne("disconnected", t => t.voice.disconnect(tag));
+    case "disconnectall": {
+      const ch = findVoice(g, rest);
+      if (!ch) return;
+      return voiceMany(`disconnectall ${ch}`, [...ch.members.values()], t => t.voice.disconnect(tag));
+    }
+    case "vcmute":
+      return voiceOne("vc muted", t => t.voice.setMute(true, tag));
+    case "vcunmute":
+      return voiceOne("vc unmuted", t => t.voice.setMute(false, tag));
+
+    // ---- members ----
+    case "warn": {
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "warn")) return true;
+      const reason = reasonFrom(1);
+      (warns[t.id] ||= []).push({ by: actor.id, reason, at: Date.now() });
+      saveWarns();
+      const n = warns[t.id].length;
+      let extra = "";
+      if (n % WARN_LIMIT === 0) {
+        if (t.moderatable) { await t.timeout(AUTO_MUTE_MS, `auto-mute after ${n} warns`); extra = ` That's ${n} warns, so they're muted for ${fmt(AUTO_MUTE_MS)}.`; }
+        else extra = ` That's ${n} warns, but I can't mute them (missing permission or role too low).`;
+      }
+      t.send(`you were warned in **${g.name}**: ${reason}`).catch(() => {});
+      await log(g, actor, "warn", `${t} warned (${n} total): ${reason}${extra}`, 0xf1c40f);
+      return say(`warned ${t} (${n} total).${extra}`), true;
+    }
+    case "warnings": {
+      const t = await member(); if (t === undefined) return;
+      if (!t) return say("can't find that member"), true;
+      const list = warns[t.id] || [];
+      if (!list.length) return say(`${t} has no warns`), true;
+      return say(`${t} has ${list.length} warn(s):\n` + list.slice(-10).map((w, i) => `${i + 1}. ${w.reason} (by <@${w.by}>, <t:${Math.floor(w.at / 1000)}:R>)`).join("\n")), true;
+    }
+    case "clearwarns": {
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "clear warns for")) return true;
+      delete warns[t.id]; saveWarns();
+      await log(g, actor, "clearwarns", `cleared all warns for ${t}`, 0x2ecc71);
+      return say(`cleared warns for ${t}`), true;
+    }
+    case "timeout": {
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "timeout")) return true;
+      const d = parseDuration(args[1]);
+      const ms = d ?? DEFAULT_TIMEOUT_MS;
+      const reason = reasonFrom(d ? 2 : 1);
+      if (!t.moderatable) return say(`I can't timeout ${t} (missing permission or my role is too low)`), true;
+      await t.timeout(ms, `${reason} (${tag})`);
+      await log(g, actor, "timeout", `${t} timed out for ${fmt(ms)}: ${reason}`, 0xe67e22);
+      return say(`timed out ${t} for ${fmt(ms)}`), true;
+    }
+    case "untimeout": {
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "untimeout")) return true;
+      if (!t.moderatable) return say(`I can't untimeout ${t} (missing permission or my role is too low)`), true;
+      await t.timeout(null, tag);
+      await log(g, actor, "untimeout", `${t} timeout removed`, 0x2ecc71);
+      return say(`removed timeout for ${t}`), true;
+    }
+    case "kick": {
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "kick")) return true;
+      if (!t.kickable) return say(`I can't kick ${t} (missing permission or my role is too low)`), true;
+      if (!heavyOk(actor)) return say(`slow down: max ${HEAVY_LIMIT} kicks/bans per ${fmt(HEAVY_WINDOW)}`), true;
+      const reason = reasonFrom(1);
+      await t.send(`you were kicked from **${g.name}**: ${reason}`).catch(() => {});
+      await t.kick(`${reason} (${tag})`);
+      await log(g, actor, "kick", `${t.user.tag} (${t.id}) kicked: ${reason}`, 0xe74c3c);
+      return say(`kicked ${t.user.tag}`), true;
+    }
+    case "nick": {
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "rename", { allowSelf: true })) return true;
+      if (!t.manageable) return say(`I can't rename ${t} (missing permission or my role is too low)`), true;
+      const name = args.slice(1).join(" ").slice(0, 32) || null;
+      const old = t.displayName;
+      await t.setNickname(name, tag);
+      await log(g, actor, "nick", `${t}: "${old}" → "${name ?? t.user.username}"`);
+      return say(name ? `renamed ${t} to ${name}` : `reset ${t}'s nickname`), true;
+    }
+    case "userinfo": {
+      const t = await member(); if (t === undefined) return;
+      if (!t) return say("can't find that member"), true;
+      const e = new EmbedBuilder().setColor(t.displayColor || 0x95a5a6).setTitle(t.user.tag).setThumbnail(t.displayAvatarURL())
+        .addFields(
+          { name: "ID", value: t.id, inline: true },
+          { name: "Joined", value: `<t:${Math.floor(t.joinedTimestamp / 1000)}:R>`, inline: true },
+          { name: "Account made", value: `<t:${Math.floor(t.user.createdTimestamp / 1000)}:R>`, inline: true },
+          { name: "Warns", value: String((warns[t.id] || []).length), inline: true },
+          { name: "Timed out", value: t.isCommunicationDisabled() ? `until <t:${Math.floor(t.communicationDisabledUntilTimestamp / 1000)}:R>` : "no", inline: true },
+          { name: "Roles", value: t.roles.cache.filter(r => r.id !== g.id).map(r => `${r}`).join(" ").slice(0, 1000) || "none" },
+        );
+      return msg.reply({ embeds: [e], allowedMentions: { repliedUser: false } }), true;
+    }
+
+    // ---- bans ----
+    case "ban":
+    case "softban": {
+      const id = userIdOf(args[0] || ""); if (!id) return;
+      if (!canBan(actor)) return say("you're not on the ban list"), true;
+      const t = await g.members.fetch(id).catch(() => null);
+      if (t && !guard(t, word)) return true;
+      if (!t && word === "softban") return say("can't find that member"), true;
+      if (id === g.ownerId) return say("nobody can ban the owner"), true;
+      if (t && !t.bannable) return say(`I can't ban ${t} (missing permission or my role is too low)`), true;
+      if (!heavyOk(actor)) return say(`slow down: max ${HEAVY_LIMIT} kicks/bans per ${fmt(HEAVY_WINDOW)}`), true;
+      const reason = reasonFrom(1);
+      if (t) await t.send(`you were ${word === "ban" ? "banned" : "kicked"} from **${g.name}**: ${reason}`).catch(() => {});
+      await g.members.ban(id, { reason: `${reason} (${tag})`, deleteMessageSeconds: word === "softban" ? 7 * 86400 : 0 });
+      if (word === "softban") await g.members.unban(id, `softban ${tag}`);
+      const who = t ? `${t.user.tag} (${id})` : `<@${id}> (${id})`;
+      await log(g, actor, word, `${who} ${word === "ban" ? "banned" : "softbanned (kicked, last 7 days of messages deleted)"}: ${reason}`, 0x992d22);
+      return say(`${word === "ban" ? "banned" : "softbanned"} ${who}`), true;
+    }
+    case "unban": {
+      const id = userIdOf(args[0] || ""); if (!id) return;
+      if (!canBan(actor)) return say("you're not on the ban list"), true;
+      const ban = await g.bans.fetch(id).catch(() => null);
+      if (!ban) return say("that user isn't banned"), true;
+      const reason = reasonFrom(1);
+      await g.members.unban(id, `${reason} (${tag})`);
+      await log(g, actor, "unban", `${ban.user.tag} (${id}) unbanned: ${reason}`, 0x2ecc71);
+      return say(`unbanned ${ban.user.tag}`), true;
+    }
+
+    // ---- channels ----
+    case "purge": {
+      const n = Number(args[0]);
+      if (!Number.isInteger(n) || n < 1) return;
+      const count = Math.min(n, 100);
+      const uid = userIdOf(args[1] || "");
+      await msg.delete().catch(() => {});
+      const fetched = await msg.channel.messages.fetch({ limit: 100 });
+      const pick = [...fetched.filter(m => !uid || m.author.id === uid).values()].slice(0, count);
+      const gone = await msg.channel.bulkDelete(pick, true);
+      await log(g, actor, "purge", `deleted ${gone.size} messages in ${msg.channel}${uid ? ` from <@${uid}>` : ""}`, 0x95a5a6);
+      const note = await msg.channel.send(`deleted ${gone.size} messages`).catch(() => null);
+      if (note) setTimeout(() => note.delete().catch(() => {}), 4000);
+      return true;
+    }
+    case "lock":
+    case "unlock": {
+      const ch = findText(g, args[0]); if (!ch) return;
+      await ch.permissionOverwrites.edit(g.roles.everyone, { SendMessages: word === "lock" ? false : null }, { reason: tag });
+      await log(g, actor, word, `${ch} ${word}ed${args[1] ? `: ${reasonFrom(1)}` : ""}`, word === "lock" ? 0xe74c3c : 0x2ecc71);
+      return say(`${word}ed ${ch}`), true;
+    }
+    case "slowmode": {
+      // "slowmode 10s", "slowmode 10s #channel", "slowmode off #channel"
+      const v = (args[0] || "").toLowerCase();
+      const secs = v === "off" || v === "0" ? 0 : (parseDuration(v) ?? -1000) / 1000;
+      if (secs < 0) return;
+      const ch = findText(g, args[1]) || msg.channel;
+      await ch.setRateLimitPerUser(Math.min(secs, 21600), tag);
+      await log(g, actor, "slowmode", `${ch} slowmode ${secs ? fmt(secs * 1000) : "off"}`);
+      return say(`slowmode in ${ch}: ${secs ? fmt(secs * 1000) : "off"}`), true;
+    }
+
+    // ---- roles ----
+    case "role": {
+      const sub = (args[0] || "").toLowerCase();
+      if (sub !== "add" && sub !== "remove") return;
+      const uid = userIdOf(args[1] || ""); const rid = roleIdOf(args[2] || "");
+      if (!uid || !rid) return;
+      const t = await g.members.fetch(uid).catch(() => null);
+      if (!guard(t, `change roles for`, { allowSelf: false })) return true;
+      const role = g.roles.cache.get(rid);
+      if (!role || role.managed) return say("can't use that role"), true;
+      if (!isOwner(actor)) {
+        if ((OWNER_ROLE && role.id === OWNER_ROLE) || role.position >= top(actor)) return say(`you can't give or take ${role}, it's not below your top role`), true;
+        if (sub === "add" && DANGEROUS.some(p => role.permissions.has(p))) return say(`${role} has staff permissions, only the owner can hand it out`), true;
+      }
+      if (role.position >= top(me)) return say(`I can't manage ${role}, it's above my role`), true;
+      if (sub === "add") await t.roles.add(role, tag); else await t.roles.remove(role, tag);
+      await log(g, actor, `role ${sub}`, `${role} ${sub === "add" ? "given to" : "removed from"} ${t}`);
+      return say(`${sub === "add" ? "gave" : "removed"} ${role} ${sub === "add" ? "to" : "from"} ${t}`), true;
+    }
+  }
+}
+
+// ---------- startup ----------
+if (!TOKEN) { console.error("PIXEL_MOD_TOKEN missing in .env"); process.exit(1); }
+
+singleInstance("pixel-mod");
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent, // must be switched on in the developer portal
+  ],
+});
+
+client.once("ready", async () => {
+  const guild = await client.guilds.fetch(GUILD_ID);
+  await guild.commands.set([]); // remove the old slash commands, mods use plain text now
+  await guild.channels.fetch();
+  console.log(`Pixel Mod ready as ${client.user.tag} (no-prefix commands)`);
+});
+
+client.on("messageCreate", async (msg) => {
+  if (msg.author.bot || msg.guildId !== GUILD_ID || !msg.content) return;
+  const content = msg.content.trim();
+  const [first, ...args] = content.split(/\s+/);
+  let word = first.toLowerCase();
+  word = ALIASES[word] || word;
+  const KNOWN = ["modhelp", "move", "moveall", "moverole", "disconnect", "disconnectall", "vcmute", "vcunmute",
+    "warn", "warnings", "clearwarns", "timeout", "untimeout", "kick", "nick", "userinfo",
+    "ban", "softban", "unban", "purge", "lock", "unlock", "slowmode", "role"];
+  if (!KNOWN.includes(word)) return;
+  if (word === "modhelp" && args.length) return;
+
+  const actor = msg.member || await msg.guild.members.fetch(msg.author.id).catch(() => null);
+  if (!actor || !isStaff(actor)) return; // non-mods: ignore silently
+
+  const rest = content.slice(first.length).trim();
+  try {
+    await run(msg, actor, word, args, rest);
+  } catch (e) {
+    msg.reply({ content: "something broke: " + (e.message || e), allowedMentions: { repliedUser: false } }).catch(() => {});
+  }
+});
+
+process.on("unhandledRejection", e => console.error(e));
+client.login(TOKEN);
