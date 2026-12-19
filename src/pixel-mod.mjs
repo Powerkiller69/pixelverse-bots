@@ -19,8 +19,8 @@
 //     rogue account can't empty the server
 // Settings live in config.json, the token in .env (PIXEL_MOD_TOKEN).
 
-import { Client, GatewayIntentBits, ChannelType, EmbedBuilder, PermissionFlagsBits } from "discord.js";
-import { loadEnv, loadConfig, store, singleInstance, ranks, logger, parseDuration, fmt, userIdOf, channelIdOf, roleIdOf } from "./common.mjs";
+import { Client, GatewayIntentBits, ChannelType, EmbedBuilder } from "discord.js";
+import { loadEnv, loadConfig, store, singleInstance, ranks, logger, parseDuration, fmt, userIdOf, channelIdOf, roleIdOf, DANGEROUS } from "./common.mjs";
 
 const getEnv = loadEnv();
 const TOKEN = getEnv("PIXEL_MOD_TOKEN");
@@ -29,6 +29,7 @@ const cfg = loadConfig();
 const GUILD_ID = cfg.guildId;
 const OWNER_ROLE = cfg.ownerRoleId;
 const WARN_LIMIT = cfg.warnLimit;
+const WARN_EXPIRE_MS = cfg.warnExpireDays * 864e5; // 0 = warns never expire
 const AUTO_MUTE_MS = cfg.autoMuteMinutes * 6e4;
 const DEFAULT_TIMEOUT_MS = cfg.defaultTimeoutMinutes * 6e4;
 const HEAVY_LIMIT = cfg.heavyLimit;
@@ -36,26 +37,36 @@ const HEAVY_WINDOW = cfg.heavyWindowMinutes * 6e4;
 const { top, isOwner, isStaff, canBan, canTouch } = ranks(cfg);
 const log = logger(cfg, "Pixel Mod");
 
-// Roles nobody but the owner can hand out with "role add".
-const DANGEROUS = [
-  PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageRoles,
-  PermissionFlagsBits.ManageChannels, PermissionFlagsBits.BanMembers, PermissionFlagsBits.KickMembers,
-  PermissionFlagsBits.ManageWebhooks, PermissionFlagsBits.MentionEveryone, PermissionFlagsBits.ModerateMembers,
-];
+// Roles with any DANGEROUS permission can only be handed out by the owner with "role add".
 
-// ---------- warn storage ----------
+// ---------- saved data (in the data folder, kept across updates) ----------
 const warnStore = store("warns.json", {});
 const warns = warnStore.get();
 const saveWarns = () => warnStore.set(warns);
+// warns younger than warnExpireDays; older ones stay saved and show in modlogs
+const activeWarns = (id) => (warns[id] || []).filter(w => !WARN_EXPIRE_MS || Date.now() - w.at < WARN_EXPIRE_MS);
 
-const heavy = new Map(); // mod id -> timestamps of bans/kicks
+// every mod action on a member gets a case number, so "modlogs @user" can show their history
+const caseStore = store("cases.json", { next: 1, list: [] });
+const cases = caseStore.get();
+function addCase(type, userId, actor, reason, extra) {
+  const c = { id: cases.next++, type, user: userId, by: actor?.id ?? null, reason, at: Date.now(), ...(extra ? { extra } : {}) };
+  cases.list.push(c);
+  caseStore.set(cases);
+  return c.id;
+}
+
+// the kick/ban rate limit is saved too, so restarting the bot doesn't reset it
+const heavyStore = store("heavy.json", {});
+const heavy = heavyStore.get();
 function heavyOk(actor) {
   if (isOwner(actor)) return true;
   const now = Date.now();
-  const list = (heavy.get(actor.id) || []).filter(t => now - t < HEAVY_WINDOW);
-  heavy.set(actor.id, list);
-  if (list.length >= HEAVY_LIMIT) return false;
+  const list = (heavy[actor.id] || []).filter(t => now - t < HEAVY_WINDOW);
+  if (list.length >= HEAVY_LIMIT) { heavy[actor.id] = list; heavyStore.set(heavy); return false; }
   list.push(now);
+  heavy[actor.id] = list;
+  heavyStore.set(heavy);
   return true;
 }
 
@@ -84,14 +95,14 @@ function findText(guild, tok) {
 const HELP = [
   "**Pixel Mod commands** (no prefix, just type them)",
   "**Voice:** `move @user <vc>` · `moveall <vc> to <vc>` · `moverole @role <vc>` · `disconnect @user` · `disconnectall <vc>` · `vcmute @user` · `vcunmute @user`",
-  "**Members:** `warn @user reason` · `warnings @user` · `clearwarns @user` · `timeout @user 10m reason` · `untimeout @user` · `kick @user reason` · `nick @user new name` · `userinfo @user`",
+  "**Members:** `warn @user reason` · `warnings @user` · `unwarn @user 2` · `clearwarns @user` · `modlogs @user` · `timeout @user 10m reason` · `untimeout @user` · `kick @user reason` · `nick @user new name` · `userinfo @user`",
   "**Bans** (ban list and owner only): `ban @user reason` · `unban <user id>` · `softban @user reason`",
   "**Channels:** `purge 20` · `purge 20 @user` · `lock #channel` · `unlock #channel` · `slowmode 10s #channel` · `slowmode off`",
   "**Roles:** `role add @user @role` · `role remove @user @role`",
-  `${WARN_LIMIT} warns = auto-mute for ${fmt(AUTO_MUTE_MS)}. Nobody can act on the owner or the owner role.`,
+  `${WARN_LIMIT} warns = auto-mute for ${fmt(AUTO_MUTE_MS)}.${WARN_EXPIRE_MS ? ` Warns expire after ${cfg.warnExpireDays} days.` : ""} Nobody can act on the owner or the owner role.`,
 ].join("\n");
 
-const ALIASES = { dc: "disconnect", dcall: "disconnectall", mute: "timeout", unmute: "untimeout", whois: "userinfo", clear: "purge", warns: "warnings" };
+const ALIASES = { dc: "disconnect", dcall: "disconnectall", mute: "timeout", unmute: "untimeout", whois: "userinfo", clear: "purge", warns: "warnings", history: "modlogs", delwarn: "unwarn" };
 
 async function run(msg, actor, word, args, rest) {
   const g = msg.guild;
@@ -175,30 +186,68 @@ async function run(msg, actor, word, args, rest) {
       const t = await member(); if (t === undefined) return;
       if (!guard(t, "warn")) return true;
       const reason = reasonFrom(1);
-      (warns[t.id] ||= []).push({ by: actor.id, reason, at: Date.now() });
+      const caseId = addCase("warn", t.id, actor, reason);
+      (warns[t.id] ||= []).push({ by: actor.id, reason, at: Date.now(), case: caseId });
       saveWarns();
-      const n = warns[t.id].length;
+      const n = activeWarns(t.id).length;
       let extra = "";
       if (n % WARN_LIMIT === 0) {
-        if (t.moderatable) { await t.timeout(AUTO_MUTE_MS, `auto-mute after ${n} warns`); extra = ` That's ${n} warns, so they're muted for ${fmt(AUTO_MUTE_MS)}.`; }
+        if (t.moderatable) {
+          await t.timeout(AUTO_MUTE_MS, `auto-mute after ${n} warns`);
+          addCase("timeout", t.id, actor, `auto-mute after ${n} warns`, fmt(AUTO_MUTE_MS));
+          extra = ` That's ${n} warns, so they're muted for ${fmt(AUTO_MUTE_MS)}.`;
+        }
         else extra = ` That's ${n} warns, but I can't mute them (missing permission or role too low).`;
       }
       t.send(`you were warned in **${g.name}**: ${reason}`).catch(() => {});
-      await log(g, actor, "warn", `${t} warned (${n} total): ${reason}${extra}`, 0xf1c40f);
-      return say(`warned ${t} (${n} total).${extra}`), true;
+      await log(g, actor, `warn · case #${caseId}`, `${t} warned (${n} active): ${reason}${extra}`, 0xf1c40f);
+      return say(`warned ${t} (${n} active, case #${caseId}).${extra}`), true;
     }
     case "warnings": {
       const t = await member(); if (t === undefined) return;
       if (!t) return say("can't find that member"), true;
-      const list = warns[t.id] || [];
-      if (!list.length) return say(`${t} has no warns`), true;
-      return say(`${t} has ${list.length} warn(s):\n` + list.slice(-10).map((w, i) => `${i + 1}. ${w.reason} (by <@${w.by}>, <t:${Math.floor(w.at / 1000)}:R>)`).join("\n")), true;
+      const list = activeWarns(t.id);
+      const expired = (warns[t.id] || []).length - list.length;
+      const note = expired ? `\n(${expired} older warn(s) expired, see \`modlogs\`)` : "";
+      if (!list.length) return say(`${t} has no active warns${note}`), true;
+      const start = Math.max(0, list.length - 10);
+      return say(`${t} has ${list.length} active warn(s):\n` + list.slice(start).map((w, i) => `${start + i + 1}. ${w.reason} (by <@${w.by}>, <t:${Math.floor(w.at / 1000)}:R>)`).join("\n") + note), true;
+    }
+    case "unwarn": {
+      // "unwarn @user 2" removes warn number 2 from "warnings @user"; "unwarn @user" removes the latest
+      const t = await member(); if (t === undefined) return;
+      if (!guard(t, "remove a warn from")) return true;
+      const list = activeWarns(t.id);
+      if (!list.length) return say(`${t} has no active warns`), true;
+      const n = args[1] ? Number(args[1]) : list.length;
+      if (!Number.isInteger(n) || n < 1 || n > list.length) return say(`pick a number from 1 to ${list.length} (see \`warnings ${t}\`)`), true;
+      const w = list[n - 1];
+      warns[t.id] = warns[t.id].filter(x => x !== w);
+      if (!warns[t.id].length) delete warns[t.id];
+      saveWarns();
+      const reason = reasonFrom(2);
+      const caseId = addCase("unwarn", t.id, actor, reason, `removed: ${w.reason}`);
+      await log(g, actor, `unwarn · case #${caseId}`, `removed warn ${n} from ${t} ("${w.reason}"): ${reason}`, 0x2ecc71);
+      return say(`removed warn ${n} from ${t} ("${w.reason}")`), true;
+    }
+    case "modlogs": {
+      // works with a mention or a plain user id, so you can look up people who were banned
+      const id = userIdOf(args[0] || ""); if (!id) return;
+      const list = cases.list.filter(c => c.user === id);
+      if (!list.length) return say(`no cases for <@${id}>`), true;
+      const lines = list.slice(-15).reverse().map(c =>
+        `**#${c.id} ${c.type}**${c.extra ? ` (${c.extra})` : ""} · ${c.reason} · by ${c.by ? `<@${c.by}>` : "system"} · <t:${Math.floor(c.at / 1000)}:R>`);
+      const e = new EmbedBuilder().setColor(0x3498db).setTitle(`Mod history (${list.length} case${list.length === 1 ? "" : "s"})`)
+        .setDescription(`<@${id}>\n\n${lines.join("\n")}`.slice(0, 4000))
+        .setFooter({ text: list.length > 15 ? "showing the latest 15" : `active warns: ${activeWarns(id).length}` });
+      return msg.reply({ embeds: [e], allowedMentions: { repliedUser: false, parse: [] } }), true;
     }
     case "clearwarns": {
       const t = await member(); if (t === undefined) return;
       if (!guard(t, "clear warns for")) return true;
       delete warns[t.id]; saveWarns();
-      await log(g, actor, "clearwarns", `cleared all warns for ${t}`, 0x2ecc71);
+      const caseId = addCase("clearwarns", t.id, actor, reasonFrom(1));
+      await log(g, actor, `clearwarns · case #${caseId}`, `cleared all warns for ${t}`, 0x2ecc71);
       return say(`cleared warns for ${t}`), true;
     }
     case "timeout": {
@@ -209,7 +258,8 @@ async function run(msg, actor, word, args, rest) {
       const reason = reasonFrom(d ? 2 : 1);
       if (!t.moderatable) return say(`I can't timeout ${t} (missing permission or my role is too low)`), true;
       await t.timeout(ms, `${reason} (${tag})`);
-      await log(g, actor, "timeout", `${t} timed out for ${fmt(ms)}: ${reason}`, 0xe67e22);
+      const caseId = addCase("timeout", t.id, actor, reason, fmt(ms));
+      await log(g, actor, `timeout · case #${caseId}`, `${t} timed out for ${fmt(ms)}: ${reason}`, 0xe67e22);
       return say(`timed out ${t} for ${fmt(ms)}`), true;
     }
     case "untimeout": {
@@ -217,7 +267,8 @@ async function run(msg, actor, word, args, rest) {
       if (!guard(t, "untimeout")) return true;
       if (!t.moderatable) return say(`I can't untimeout ${t} (missing permission or my role is too low)`), true;
       await t.timeout(null, tag);
-      await log(g, actor, "untimeout", `${t} timeout removed`, 0x2ecc71);
+      const caseId = addCase("untimeout", t.id, actor, reasonFrom(1));
+      await log(g, actor, `untimeout · case #${caseId}`, `${t} timeout removed`, 0x2ecc71);
       return say(`removed timeout for ${t}`), true;
     }
     case "kick": {
@@ -228,7 +279,8 @@ async function run(msg, actor, word, args, rest) {
       const reason = reasonFrom(1);
       await t.send(`you were kicked from **${g.name}**: ${reason}`).catch(() => {});
       await t.kick(`${reason} (${tag})`);
-      await log(g, actor, "kick", `${t.user.tag} (${t.id}) kicked: ${reason}`, 0xe74c3c);
+      const caseId = addCase("kick", t.id, actor, reason);
+      await log(g, actor, `kick · case #${caseId}`, `${t.user.tag} (${t.id}) kicked: ${reason}`, 0xe74c3c);
       return say(`kicked ${t.user.tag}`), true;
     }
     case "nick": {
@@ -249,7 +301,8 @@ async function run(msg, actor, word, args, rest) {
           { name: "ID", value: t.id, inline: true },
           { name: "Joined", value: `<t:${Math.floor(t.joinedTimestamp / 1000)}:R>`, inline: true },
           { name: "Account made", value: `<t:${Math.floor(t.user.createdTimestamp / 1000)}:R>`, inline: true },
-          { name: "Warns", value: String((warns[t.id] || []).length), inline: true },
+          { name: "Warns", value: String(activeWarns(t.id).length), inline: true },
+          { name: "Cases", value: String(cases.list.filter(c => c.user === t.id).length), inline: true },
           { name: "Timed out", value: t.isCommunicationDisabled() ? `until <t:${Math.floor(t.communicationDisabledUntilTimestamp / 1000)}:R>` : "no", inline: true },
           { name: "Roles", value: t.roles.cache.filter(r => r.id !== g.id).map(r => `${r}`).join(" ").slice(0, 1000) || "none" },
         );
@@ -272,7 +325,8 @@ async function run(msg, actor, word, args, rest) {
       await g.members.ban(id, { reason: `${reason} (${tag})`, deleteMessageSeconds: word === "softban" ? 7 * 86400 : 0 });
       if (word === "softban") await g.members.unban(id, `softban ${tag}`);
       const who = t ? `${t.user.tag} (${id})` : `<@${id}> (${id})`;
-      await log(g, actor, word, `${who} ${word === "ban" ? "banned" : "softbanned (kicked, last 7 days of messages deleted)"}: ${reason}`, 0x992d22);
+      const caseId = addCase(word, id, actor, reason);
+      await log(g, actor, `${word} · case #${caseId}`, `${who} ${word === "ban" ? "banned" : "softbanned (kicked, last 7 days of messages deleted)"}: ${reason}`, 0x992d22);
       return say(`${word === "ban" ? "banned" : "softbanned"} ${who}`), true;
     }
     case "unban": {
@@ -282,7 +336,8 @@ async function run(msg, actor, word, args, rest) {
       if (!ban) return say("that user isn't banned"), true;
       const reason = reasonFrom(1);
       await g.members.unban(id, `${reason} (${tag})`);
-      await log(g, actor, "unban", `${ban.user.tag} (${id}) unbanned: ${reason}`, 0x2ecc71);
+      const caseId = addCase("unban", id, actor, reason);
+      await log(g, actor, `unban · case #${caseId}`, `${ban.user.tag} (${id}) unbanned: ${reason}`, 0x2ecc71);
       return say(`unbanned ${ban.user.tag}`), true;
     }
 
@@ -293,12 +348,22 @@ async function run(msg, actor, word, args, rest) {
       const count = Math.min(n, 100);
       const uid = userIdOf(args[1] || "");
       await msg.delete().catch(() => {});
-      const fetched = await msg.channel.messages.fetch({ limit: 100 });
-      const pick = [...fetched.filter(m => !uid || m.author.id === uid).values()].slice(0, count);
+      // with a user, look back up to 500 messages to find enough of theirs
+      const pick = [];
+      let before;
+      for (let page = 0; page < (uid ? 5 : 1) && pick.length < count; page++) {
+        const batch = await msg.channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+        if (!batch.size) break;
+        for (const m of batch.values()) if ((!uid || m.author.id === uid) && m.id !== msg.id && pick.length < count) pick.push(m);
+        before = batch.last().id;
+      }
+      // Discord only bulk-deletes messages younger than 14 days
       const gone = await msg.channel.bulkDelete(pick, true);
-      await log(g, actor, "purge", `deleted ${gone.size} messages in ${msg.channel}${uid ? ` from <@${uid}>` : ""}`, 0x95a5a6);
-      const note = await msg.channel.send(`deleted ${gone.size} messages`).catch(() => null);
-      if (note) setTimeout(() => note.delete().catch(() => {}), 4000);
+      const old = pick.length - gone.size;
+      const oldNote = old ? ` (${old} older than 14 days skipped, Discord won't bulk-delete those)` : "";
+      await log(g, actor, "purge", `deleted ${gone.size} messages in ${msg.channel}${uid ? ` from <@${uid}>` : ""}${oldNote}`, 0x95a5a6);
+      const note = await msg.channel.send(`deleted ${gone.size} messages${oldNote}`).catch(() => null);
+      if (note) setTimeout(() => note.delete().catch(() => {}), old ? 8000 : 4000);
       return true;
     }
     case "lock":
@@ -369,7 +434,7 @@ client.on("messageCreate", async (msg) => {
   let word = first.toLowerCase();
   word = ALIASES[word] || word;
   const KNOWN = ["modhelp", "move", "moveall", "moverole", "disconnect", "disconnectall", "vcmute", "vcunmute",
-    "warn", "warnings", "clearwarns", "timeout", "untimeout", "kick", "nick", "userinfo",
+    "warn", "warnings", "unwarn", "clearwarns", "modlogs", "timeout", "untimeout", "kick", "nick", "userinfo",
     "ban", "softban", "unban", "purge", "lock", "unlock", "slowmode", "role"];
   if (!KNOWN.includes(word)) return;
   if (word === "modhelp" && args.length) return;

@@ -1,12 +1,20 @@
 // Shared helpers for Pixel Mod and Pixel Security:
 // reading .env and config.json, the single-instance lock, rank checks and mod-log posting.
 
-import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { EmbedBuilder } from "discord.js";
+import { EmbedBuilder, PermissionFlagsBits } from "discord.js";
 
 export const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+
+// Permissions that make a role a staff role. Handing one out is how a server gets taken over.
+export const DANGEROUS = [
+  PermissionFlagsBits.Administrator, PermissionFlagsBits.ManageGuild, PermissionFlagsBits.ManageRoles,
+  PermissionFlagsBits.ManageChannels, PermissionFlagsBits.BanMembers, PermissionFlagsBits.KickMembers,
+  PermissionFlagsBits.ManageWebhooks, PermissionFlagsBits.MentionEveryone, PermissionFlagsBits.ModerateMembers,
+];
+export const dangerousIn = (bits) => DANGEROUS.filter(p => (BigInt(bits ?? 0) & p) === p);
 
 // ---------- .env ----------
 export function loadEnv() {
@@ -29,6 +37,7 @@ const DEFAULTS = {
   banRoleIds: [],
   logChannelId: "",
   warnLimit: 3,
+  warnExpireDays: 30,
   autoMuteMinutes: 60,
   defaultTimeoutMinutes: 10,
   heavyLimit: 5,
@@ -38,6 +47,9 @@ const DEFAULTS = {
     burstLimit: 3,
     burstWindowMinutes: 5,
     autoStrip: true,
+    kickUnapprovedBots: true,
+    allowedBotIds: [],
+    revertEscalation: true,
     lockdownSkipChannelIds: [],
   },
 };
@@ -58,12 +70,27 @@ export function loadConfig() {
   return cfg;
 }
 
-// ---------- json storage next to the code ----------
+// ---------- json storage ----------
+// Saved data (warns, cases, lockdown) lives in the data folder, not next to the code,
+// so uploading a new version of the bots never overwrites it. Set DATA_DIR in .env to
+// keep it somewhere else. Files from older versions, saved next to the code, are moved here.
+export function dataDir() {
+  const dir = resolve(ROOT, loadEnv()("DATA_DIR") || "data");
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
 export function store(name, fallback) {
-  const file = join(ROOT, name);
+  const dir = dataDir();
+  const file = join(dir, name);
+  const old = join(ROOT, name);
+  if (!existsSync(file) && existsSync(old)) { try { renameSync(old, file); } catch {} }
   let data = fallback;
   try { data = JSON.parse(readFileSync(file, "utf8")); } catch {}
-  return { get: () => data, set: (d) => { data = d; writeFileSync(file, JSON.stringify(d, null, 2)); } };
+  return {
+    get: () => data,
+    // write a temp file first, so a crash mid-write can't leave a half-written file
+    set: (d) => { data = d; writeFileSync(file + ".tmp", JSON.stringify(d, null, 2)); renameSync(file + ".tmp", file); },
+  };
 }
 
 // ---------- single instance lock ----------

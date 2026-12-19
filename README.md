@@ -43,9 +43,11 @@ So a mod saying "ban that guy lol" does nothing, but `ban @user` works. Non-staf
 | `disconnectall <vc>` | Empty a voice channel |
 | `vcmute @user` / `vcunmute @user` | Server-mute or unmute in voice |
 | **Members** | |
-| `warn @user reason` | Warn someone. Every 3rd warn mutes them for an hour |
-| `warnings @user` (or `warns`) | List their warns |
+| `warn @user reason` | Warn someone. Every 3rd active warn mutes them for an hour. Warns expire after 30 days |
+| `warnings @user` (or `warns`) | List their active warns, numbered |
+| `unwarn @user 2` (or `delwarn`) | Remove warn number 2. Leave the number out to remove the latest |
 | `clearwarns @user` | Wipe their warns |
+| `modlogs @user` (or `history`) | Their full history: every warn, timeout, kick and ban with case numbers. Works with a user ID for people who left |
 | `timeout @user 10m reason` (or `mute`) | Time out. Units: s, m, h, d, w. Defaults to 10m |
 | `untimeout @user` (or `unmute`) | Remove a timeout |
 | `kick @user reason` | Kick |
@@ -57,7 +59,7 @@ So a mod saying "ban that guy lol" does nothing, but `ban @user` works. Non-staf
 | `unban <user id>` | Unban |
 | **Channels** | |
 | `purge 20` (or `clear`) | Delete the last 20 messages (max 100, newer than 14 days) |
-| `purge 20 @user` | Delete that person's messages from the last 100 |
+| `purge 20 @user` | Delete that person's last 20 messages, looking back up to 500 messages |
 | `lock #channel` / `unlock #channel` | Stop or allow @everyone sending messages there |
 | `slowmode 10s` / `slowmode 10s #channel` / `slowmode off` | Set slowmode |
 | **Roles** | |
@@ -75,7 +77,11 @@ So a mod saying "ban that guy lol" does nothing, but `ban @user` works. Non-staf
 What it does on its own:
 
 - **Audit-log watch.** Bans, kicks, unbans, timeouts, role changes, channel or role deletes, new bots and new webhooks done by a person (not through Pixel Mod) are posted to the mod-log.
-- **Rogue staff stop.** If one person does more than `burstLimit` dangerous actions (ban, kick, channel delete, role delete, bot add, webhook create, prune) in `burstWindowMinutes`, Pixel Security removes their roles and pings the owner. Set `autoStrip` to `false` to only alert.
+- **Rogue staff stop.** If one person does more than `burstLimit` dangerous actions (ban, kick, channel delete, role delete, bot add, webhook create, prune, handing out staff permissions) in `burstWindowMinutes`, Pixel Security removes their roles and pings the owner. A bot can't lose its own role, so a rogue bot is kicked instead. Set `autoStrip` to `false` to only alert.
+- **Unapproved bots kicked.** A bot added by anyone but the owner is kicked at once, unless its ID is in `allowedBotIds` or `trustedBotIds`.
+- **Staff permissions taken back.** If anyone but the owner or a trusted bot gives someone a role with staff permissions (Administrator, Ban, Kick, Manage Roles, Manage Channels, Manage Server, Manage Webhooks, Mention Everyone, Timeout), edits a role to gain them, or creates a role with them, Pixel Security undoes it.
+- **Webhook spam stopped.** A webhook that pings @everyone or @here 3 times in a minute is deleted.
+- **Less noise.** Nickname changes, and normal roles handed out by bots (reaction roles, level roles), aren't logged.
 
 ---
 
@@ -142,10 +148,14 @@ Copy `config.example.json` to `config.json`. To copy IDs, turn on **Developer Mo
 | `banRoleIds` | Roles allowed to ban, such as Admin |
 | `logChannelId` | Your private mod-log channel |
 | `warnLimit` | Warns before an auto-mute (default 3) |
+| `warnExpireDays` | Days before a warn stops counting (default 30, `0` = never). Expired warns still show in `modlogs` |
 | `autoMuteMinutes` | Auto-mute length (default 60) |
 | `defaultTimeoutMinutes` | Timeout length when no time is given (default 10) |
 | `heavyLimit`, `heavyWindowMinutes` | Max kicks and bans per mod in that window (default 5 in 10) |
-| `security.trustedBotIds` | Bots Pixel Security shouldn't report. Put Pixel Mod's user ID here, since it logs its own actions |
+| `security.trustedBotIds` | Bots Pixel Security shouldn't report or block. Put Pixel Mod's user ID here, since it logs its own actions, plus your anti-nuke bot (Wick, Security Bot) |
+| `security.kickUnapprovedBots` | `true` kicks any bot added by someone other than the owner (default `true`) |
+| `security.allowedBotIds` | Bots a non-owner may add without them being kicked |
+| `security.revertEscalation` | `true` undoes staff permissions handed out by anyone but the owner (default `true`) |
 | `security.burstLimit`, `security.burstWindowMinutes` | Dangerous actions allowed before someone is stopped (default more than 3 in 5 minutes) |
 | `security.autoStrip` | `true` removes the rogue person's roles, `false` only alerts |
 | `security.lockdownSkipChannelIds` | Channels `lockdown` should leave alone. The mod-log is always skipped |
@@ -183,7 +193,7 @@ Your PC has to stay on for the bots to stay online. A free host like [Wispbyte](
 
 The panel's file manager is private to you, so `.env` is safe there. Just never put it in a public repo.
 
-Warns are saved in `warns.json` and the lockdown state in `lockdown.json`, next to the code. Keep them if you move hosts.
+Warns, mod cases, the kick/ban rate limit and the lockdown state are saved in the `data` folder. Uploading a new version never overwrites it, so you can update the bots without losing warns. **Don't delete the `data` folder when you update.** To keep it somewhere else, set `DATA_DIR` in `.env`. If you're updating from an older version, its `warns.json` is moved into `data` on the first start. Copy the `data` folder if you move hosts.
 
 ## Working with Wick, Security Bot and other anti-nuke bots
 

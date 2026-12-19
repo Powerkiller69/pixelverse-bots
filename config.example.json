@@ -7,16 +7,20 @@
   "logChannelId": "MOD_LOG_CHANNEL_ID",
 
   "warnLimit": 3,
+  "warnExpireDays": 30,
   "autoMuteMinutes": 60,
   "defaultTimeoutMinutes": 10,
   "heavyLimit": 5,
   "heavyWindowMinutes": 10,
 
   "security": {
-    "trustedBotIds": ["PIXEL_MOD_BOT_USER_ID"],
+    "trustedBotIds": ["PIXEL_MOD_BOT_USER_ID", "ANTI_NUKE_BOT_USER_ID"],
     "burstLimit": 3,
     "burstWindowMinutes": 5,
     "autoStrip": true,
+    "kickUnapprovedBots": true,
+    "allowedBotIds": [],
+    "revertEscalation": true,
     "lockdownSkipChannelIds": []
   }
 }
