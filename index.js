@@ -1,3 +1,7 @@
+import { rmSync } from "node:fs";
+// Lock files left from an earlier run are stale: this process is the only launcher.
+for (const f of [".pixel-mod.pid", ".pixel-security.pid"]) rmSync(new URL(f, import.meta.url), { force: true });
+
 // Starts both bots from one process, for hosts that give you one server
 // (many panels run index.js by default). Each bot only starts if its token is set.
 // If a bot crashes it is restarted after 5 seconds.
